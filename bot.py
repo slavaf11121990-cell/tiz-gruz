@@ -40,6 +40,11 @@ TRANSPORTS = [
     "Длинномер",
 ]
 
+LOAD_TYPES = [
+    "🚛 Вся машина (отдельный рейс)",
+    "📦 Попутный догруз",
+]
+
 LEGACY_TRANSPORT_MAP = {
     "Легковая до 800 кг (фургон, пикап)": "Легковая до 800 кг (фургон)",
 }
@@ -56,14 +61,14 @@ def init_db():
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS passengers (
             user_id INTEGER PRIMARY KEY, step TEXT, point_from TEXT, point_to TEXT,
-            transport TEXT, seats TEXT, weight TEXT, day TEXT, time TEXT, phone TEXT
+            transport TEXT, load_type TEXT, seats TEXT, weight TEXT, day TEXT, time TEXT, phone TEXT
         )
     """)
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS orders (
             order_id INTEGER PRIMARY KEY AUTOINCREMENT, passenger_id INTEGER,
             order_type TEXT, point_from TEXT, point_to TEXT, transport TEXT,
-            seats TEXT, weight TEXT, day TEXT, time TEXT, phone TEXT,
+            load_type TEXT, seats TEXT, weight TEXT, day TEXT, time TEXT, phone TEXT,
             status TEXT, driver_id INTEGER
         )
     """)
@@ -78,8 +83,10 @@ def migrate_db():
         ("drivers", "cities", "TEXT"),
         ("drivers", "transport", "TEXT"),
         ("passengers", "transport", "TEXT"),
+        ("passengers", "load_type", "TEXT"),
         ("passengers", "weight", "TEXT"),
         ("orders", "transport", "TEXT"),
+        ("orders", "load_type", "TEXT"),
         ("orders", "weight", "TEXT"),
     ]
     for table, col, typ in migrations:
@@ -114,6 +121,16 @@ def transport_kb():
     for item in TRANSPORTS:
         kb.add_button(item, color=VkKeyboardColor.SECONDARY)
         kb.add_line()
+    kb.add_button("❌ Отмена", color=VkKeyboardColor.NEGATIVE)
+    return kb.get_keyboard()
+
+
+def load_type_kb():
+    kb = VkKeyboard(one_time=False, inline=True)
+    kb.add_button("🚛 Вся машина (отдельный рейс)", color=VkKeyboardColor.PRIMARY)
+    kb.add_line()
+    kb.add_button("📦 Попутный догруз", color=VkKeyboardColor.SECONDARY)
+    kb.add_line()
     kb.add_button("❌ Отмена", color=VkKeyboardColor.NEGATIVE)
     return kb.get_keyboard()
 
@@ -230,13 +247,14 @@ def driver_matches(driver_cities, driver_transport, p_from, p_to, p_transport):
 
 def broadcast_order(cursor, order_id):
     cursor.execute(
-        "SELECT order_type, point_from, point_to, transport, seats, weight, day, time FROM orders WHERE order_id = ?",
+        "SELECT order_type, point_from, point_to, transport, load_type, seats, weight, day, time FROM orders WHERE order_id = ?",
         (order_id,)
     )
     o = cursor.fetchone()
     if not o:
         return
-    o_type, p_from, p_to, p_transport, p_seats, p_weight, p_day, p_time = o
+    o_type, p_from, p_to, p_transport, p_load_type, p_seats, p_weight, p_day, p_time = o
+    format_str = p_load_type if p_load_type else "не указан"
 
     order_date = parse_order_date(p_day)
     if order_date is None:
@@ -253,12 +271,13 @@ def broadcast_order(cursor, order_id):
         "📍 Откуда: {}\n"
         "🎯 Куда: {}\n"
         "🚗 Машина: {}\n"
+        "📋 Формат: {}\n"
         "📦 Груз: {}\n"
         "⚖️ Вес: {}\n"
         "📅 Дата: {}\n"
         "🕐 Время: {}\n\n"
         "⚠️ Номер телефона будет доступен после нажатия кнопки!"
-    ).format(order_id, p_from, p_to, p_transport, p_seats, p_weight, p_day, p_time)
+    ).format(order_id, p_from, p_to, p_transport, format_str, p_seats, p_weight, p_day, p_time)
 
     cursor.execute("SELECT user_id, cities, transport FROM drivers WHERE user_id NOT IN (SELECT user_id FROM blacklist)")
     for driver_id, driver_cities, driver_transport in cursor.fetchall():
@@ -455,7 +474,17 @@ def handle_message(user_id, text, payload):
             if norm_t not in TRANSPORTS:
                 send_msg(user_id, "Пожалуйста, выберите тип машины из кнопок:", transport_kb())
                 return
-            cursor.execute("UPDATE passengers SET transport=?, step='get_cargo' WHERE user_id=?", (norm_t, user_id))
+            cursor.execute("UPDATE passengers SET transport=?, step='get_load_type' WHERE user_id=?", (norm_t, user_id))
+            conn.commit()
+            send_msg(user_id, "Нужна вся машина целиком или отправите попутным догрузом?", load_type_kb())
+            return
+
+        if step == 'get_load_type':
+            if text not in LOAD_TYPES:
+                send_msg(user_id, "Пожалуйста, выберите вариант из кнопок:", load_type_kb())
+                return
+            clean_lt = "Вся машина" if "Вся машина" in text else "Попутный догруз"
+            cursor.execute("UPDATE passengers SET load_type=?, step='get_cargo' WHERE user_id=?", (clean_lt, user_id))
             conn.commit()
             send_msg(user_id, "Что именно отправляете? Напишите кратко.\nНапример: «коленвал», «документы», «коробка с запчастями»", keyboard=cancel_kb())
             return
@@ -513,13 +542,13 @@ def handle_message(user_id, text, payload):
             return
 
         if step == 'confirm_order' and text == "✅ НОМЕР ВЕРНЫЙ":
-            cursor.execute("SELECT point_from, point_to, transport, seats, weight, day, time, phone FROM passengers WHERE user_id=?", (user_id,))
+            cursor.execute("SELECT point_from, point_to, transport, load_type, seats, weight, day, time, phone FROM passengers WHERE user_id=?", (user_id,))
             p = cursor.fetchone()
             if p:
-                p_from, p_to, p_transport, p_cargo, p_weight, p_day, p_time, p_phone = p
+                p_from, p_to, p_transport, p_load_type, p_cargo, p_weight, p_day, p_time, p_phone = p
                 cursor.execute(
-                    "INSERT INTO orders (passenger_id, order_type, point_from, point_to, transport, seats, weight, day, time, phone, status) VALUES (?,?,?,?,?,?,?,?,?,?,'active')",
-                    (user_id, 'cargo', p_from, p_to, p_transport, p_cargo, p_weight, p_day, p_time, p_phone)
+                    "INSERT INTO orders (passenger_id, order_type, point_from, point_to, transport, load_type, seats, weight, day, time, phone, status) VALUES (?,?,?,?,?,?,?,?,?,?,?,'active')",
+                    (user_id, 'cargo', p_from, p_to, p_transport, p_load_type, p_cargo, p_weight, p_day, p_time, p_phone)
                 )
                 oid = cursor.lastrowid
                 conn.commit()
