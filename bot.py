@@ -1,8 +1,10 @@
 import os
 import re
+import sys
 import time
 import sqlite3
 import json
+import traceback
 import requests
 from datetime import date
 from vk_api import VkApi
@@ -10,9 +12,15 @@ from vk_api.utils import get_random_id
 from vk_api.bot_longpoll import VkBotLongPoll, VkBotEventType
 from vk_api.keyboard import VkKeyboard, VkKeyboardColor
 
+def log(msg):
+    print(msg, flush=True)
+
 TOKEN = os.environ.get('VK_TOKEN')
 GROUP_ID = int(os.environ.get('GROUP_ID', 244280030))
 ADMIN_ID = int(os.environ.get('ADMIN_ID', 572959468))
+
+if not TOKEN:
+    log("ОШИБКА: Не задана переменная окружения VK_TOKEN!")
 
 vk_session = VkApi(token=TOKEN)
 vk = vk_session.get_api()
@@ -117,10 +125,19 @@ def cancel_kb():
 
 
 def transport_kb():
+    # Лимит ВК для inline-клавиатуры: максимум 6 строк и 10 кнопок!
     kb = VkKeyboard(one_time=False, inline=True)
-    for item in TRANSPORTS:
-        kb.add_button(item, color=VkKeyboardColor.SECONDARY)
-        kb.add_line()
+    kb.add_button("Легковая до 400 кг", color=VkKeyboardColor.SECONDARY)
+    kb.add_line()
+    kb.add_button("Легковая до 800 кг (фургон)", color=VkKeyboardColor.SECONDARY)
+    kb.add_line()
+    kb.add_button("Грузовая открытая 5–10 т", color=VkKeyboardColor.SECONDARY)
+    kb.add_line()
+    kb.add_button("Грузовая закрытая 5–10 т", color=VkKeyboardColor.SECONDARY)
+    kb.add_line()
+    kb.add_button("Автомобиль свыше 10 т", color=VkKeyboardColor.SECONDARY)
+    kb.add_line()
+    kb.add_button("Длинномер", color=VkKeyboardColor.SECONDARY)
     kb.add_button("❌ Отмена", color=VkKeyboardColor.NEGATIVE)
     return kb.get_keyboard()
 
@@ -258,11 +275,11 @@ def broadcast_order(cursor, order_id):
 
     order_date = parse_order_date(p_day)
     if order_date is None:
-        print("Заказ №{}: не удалось распарсить дату '{}', не рассылаю.".format(order_id, p_day))
+        log("Заказ №{}: не удалось распарсить дату '{}', не рассылаю.".format(order_id, p_day))
         cursor.execute("UPDATE orders SET status='expired' WHERE order_id=?", (order_id,))
         return
     if order_date < date.today():
-        print("Заказ №{} на {} просрочен, не рассылаю.".format(order_id, p_day))
+        log("Заказ №{} на {} просрочен, не рассылаю.".format(order_id, p_day))
         cursor.execute("UPDATE orders SET status='expired' WHERE order_id=?", (order_id,))
         return
 
@@ -285,7 +302,7 @@ def broadcast_order(cursor, order_id):
             try:
                 send_msg(driver_id, order_text, take_order_kb(order_id))
             except Exception as e:
-                print("Не удалось отправить заказ водителю {}: {}".format(driver_id, e))
+                log("Не удалось отправить заказ водителю {}: {}".format(driver_id, e))
 
 
 def handle_message(user_id, text, payload):
@@ -571,17 +588,19 @@ def handle_message(user_id, text, payload):
 
 
 if __name__ == "__main__":
-    print("Бот ТИЗ Груз запущен...")
+    log("Бот ТИЗ Груз запущен (GROUP_ID={})...".format(GROUP_ID))
     while True:
         try:
             vk_session = VkApi(token=TOKEN)
             vk = vk_session.get_api()
             longpoll = VkBotLongPoll(vk_session, GROUP_ID, wait=15)
+            log("Подключение к LongPoll ВК успешно!")
             for event in longpoll.listen():
                 if event.type == VkBotEventType.MESSAGE_NEW:
                     u_id = event.obj.message.get('from_id')
                     txt = event.obj.message.get('text', '')
                     p_load = event.obj.message.get('payload')
+                    log("Входящее сообщение от {}: {}".format(u_id, txt))
                     if p_load and isinstance(p_load, str):
                         try:
                             p_load = json.loads(p_load)
@@ -590,12 +609,14 @@ if __name__ == "__main__":
                     try:
                         handle_message(u_id, txt, p_load)
                     except Exception as e:
-                        print("Ошибка при обработке сообщения от {}: {}".format(u_id, e))
+                        log("Ошибка при обработке сообщения от {}: {}".format(u_id, e))
+                        log(traceback.format_exc())
         except requests.exceptions.ReadTimeout:
             continue
         except requests.exceptions.ConnectionError as e:
-            print("Потеряно соединение с ВК: {}. Переподключение через 5 секунд...".format(e))
+            log("Потеряно соединение с ВК: {}. Переподключение через 5 секунд...".format(e))
             time.sleep(5)
         except Exception as e:
-            print("Критическая ошибка LongPoll: {}. Переподключение через 5 секунд...".format(e))
+            log("Критическая ошибка LongPoll: {}. Переподключение через 5 секунд...".format(e))
+            log(traceback.format_exc())
             time.sleep(5)
